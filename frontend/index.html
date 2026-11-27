@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Edge FDC &amp; Real-time War Room | 半導體機台邊緣高頻監控系統</title>
+  <link rel="stylesheet" href="css/style.css" />
+  <!-- Apache ECharts (with built-in HTML5 Canvas fallback in spc_chart.js if offline) -->
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js" defer></script>
+  <script src="js/ws_client.js" defer></script>
+  <script src="js/spc_chart.js" defer></script>
+  <script src="js/wafer_map.js" defer></script>
+  <script src="js/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">EDGE FDC</div>
+      <div>
+        <h1>半導體機台邊緣高頻監控與即時戰情室</h1>
+        <p class="subtitle">C++ SECS/GEM Edge Core (Lock-Free Ring Buffer) + HTML5 WebSocket War Room</p>
+      </div>
+    </div>
+
+    <div class="topbar-status">
+      <div class="pill" id="ws-status-pill">
+        <span class="dot dot-offline" id="ws-status-dot"></span>
+        <span id="ws-status-text">連線中 (ws://localhost:8080)</span>
+      </div>
+      <div class="pill mono">
+        FDC 延遲: <strong id="hdr-latency">0.00 µs</strong>
+      </div>
+      <div class="pill mono">
+        SECS-II 封包: <strong id="hdr-frames">0</strong>
+      </div>
+      <div class="pill mono">
+        Ring Buffer 積壓: <strong id="hdr-backlog">0</strong>
+      </div>
+    </div>
+  </header>
+
+  <main class="dashboard">
+    <!-- KPI Summary Row -->
+    <section class="kpi-grid" aria-label="核心指標">
+      <article class="kpi-card">
+        <span class="kpi-label">連線機台數 (SECS/GEM)</span>
+        <strong class="kpi-value" id="kpi-online">0 / 10</strong>
+        <span class="kpi-sub">TCP 二進位串流閘道 Port 9000</span>
+      </article>
+      <article class="kpi-card kpi-alert">
+        <span class="kpi-label">自動鎖機 (Auto Lot Hold)</span>
+        <strong class="kpi-value" id="kpi-hold">0</strong>
+        <span class="kpi-sub">3-Sigma 超限 &lt;10ms 即時攔截</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">全廠即時良率 (Fab Yield)</span>
+        <strong class="kpi-value" id="kpi-yield">100.00%</strong>
+        <span class="kpi-sub">300mm Wafer Map 動態統計</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">邊緣 FDC 平均耗時</span>
+        <strong class="kpi-value" id="kpi-avg-us">0.00 µs</strong>
+        <span class="kpi-sub" id="kpi-max-us">峰值: 0.00 µs (目標 &lt;10,000 µs)</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">目前監看機台</span>
+        <strong class="kpi-value" id="kpi-selected-tool">ETCH-01</strong>
+        <span class="kpi-sub" id="kpi-selected-lot">LOT-2611-A / Wafer #1001</span>
+      </article>
+    </section>
+
+    <!-- Pain Point 1 & 2: 10-Tool CSS Grid Matrix -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>廠區 10 台機台即時狀態矩陣 (點擊機台切換 SPC 與 Wafer Map)</h2>
+        <div class="legend">
+          <span><i class="dot dot-run"></i> RUN 正常</span>
+          <span><i class="dot dot-warn"></i> WARN 漂移預警</span>
+          <span><i class="dot dot-hold"></i> HOLD 3σ 自動鎖定</span>
+          <span><i class="dot dot-offline"></i> OFFLINE</span>
+        </div>
+      </div>
+      <div class="tool-grid" id="tool-grid"></div>
+    </section>
+
+    <!-- Middle Split: SPC Chart + Wafer Map -->
+    <section class="split-row">
+      <!-- Real-time SPC Control Chart -->
+      <article class="panel panel-spc">
+        <div class="panel-header">
+          <div>
+            <h2>即時 SPC 統計製程管制圖 — <span id="spc-tool-label">ETCH-01</span></h2>
+            <p class="panel-desc">滑動視窗均值 X̄ 與 ±3σ 管制界線 (UCL / LCL)</p>
+          </div>
+          <div class="tab-group" id="spc-metric-tabs">
+            <button type="button" class="tab-btn active" data-metric="temp">腔體溫度 (°C)</button>
+            <button type="button" class="tab-btn" data-metric="press">腔體壓力 (mTorr)</button>
+            <button type="button" class="tab-btn" data-metric="rf">射頻功率 (W)</button>
+          </div>
+        </div>
+        <div class="spc-stats-bar mono">
+          <span>即時值: <strong id="spc-cur-val">--</strong></span>
+          <span>均值 X̄: <strong id="spc-mean-val">--</strong></span>
+          <span>UCL (+3σ): <strong id="spc-ucl-val">--</strong></span>
+          <span>LCL (-3σ): <strong id="spc-lcl-val">--</strong></span>
+          <span>Z-Score: <strong id="spc-z-val">0.00σ</strong></span>
+        </div>
+        <div id="spc-chart-box" class="chart-box">
+          <canvas id="spc-fallback-canvas"></canvas>
+        </div>
+      </article>
+
+      <!-- Interactive Wafer Map -->
+      <article class="panel panel-wafer">
+        <div class="panel-header">
+          <div>
+            <h2>互動式晶圓良率圖 (Wafer Map) — <span id="wafer-tool-label">ETCH-01</span></h2>
+            <p class="panel-desc">點擊紅色異常 Die 非同步載入 C++ AOI 瑕疵局部放大圖</p>
+          </div>
+          <div class="wafer-counts mono">
+            <span class="tag-pass">Pass: <strong id="wafer-pass-cnt">0</strong></span>
+            <span class="tag-fail">Fail: <strong id="wafer-fail-cnt">0</strong></span>
+          </div>
+        </div>
+        <div class="wafer-canvas-wrap">
+          <canvas id="wafer-map-canvas" width="360" height="360"></canvas>
+          <div class="wafer-tooltip hidden" id="wafer-tooltip"></div>
+        </div>
+        <div class="wafer-legend">
+          <span><i class="swatch swatch-pass"></i> 良率正常 (Pass)</span>
+          <span><i class="swatch swatch-warn"></i> 參數漂移 (Drift)</span>
+          <span><i class="swatch swatch-fail"></i> AOI / 3σ 異常 (可點擊檢視)</span>
+          <span><i class="swatch swatch-untested"></i> 未掃描</span>
+        </div>
+      </article>
+    </section>
+
+    <!-- Bottom Split: Remote Host Command (SECS-II S2F41) + Live Alarm Log -->
+    <section class="split-row">
+      <article class="panel panel-controls">
+        <div class="panel-header">
+          <div>
+            <h2>SECS-II (S2F41) 遠端機台控制與故障演練</h2>
+            <p class="panel-desc">透過 C++ 協定轉換閘道將瀏覽器操作指令轉譯為二進位 S2F41 封包</p>
+          </div>
+        </div>
+
+        <div class="control-block">
+          <h3>針對選中機台 (<span id="ctrl-tool-id">ETCH-01</span>) 下達遠端指令</h3>
+          <div class="btn-row">
+            <button type="button" class="btn btn-success" id="btn-release-hold">解除 Lot Hold (LOT_RELEASE)</button>
+            <button type="button" class="btn btn-danger" id="btn-manual-hold">手動緊急停機 (LOT_HOLD)</button>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-warning" id="btn-inject-drift">模擬異常：注入緩慢溫度/壓力漂移</button>
+            <button type="button" class="btn btn-warning-alt" id="btn-inject-spike">模擬異常：注入突發 3σ 脈衝與 AOI 瑕疵</button>
+          </div>
+        </div>
+
+        <form class="recipe-form" id="recipe-form">
+          <h3>遠端配方參數下發 (Recipe Setpoint Download)</h3>
+          <div class="form-grid">
+            <label>
+              目標溫度 (°C)
+              <input type="number" step="0.1" id="recipe-temp" value="65.0" required />
+            </label>
+            <label>
+              目標壓力 (mTorr)
+              <input type="number" step="0.5" id="recipe-press" value="120.0" required />
+            </label>
+            <label>
+              目標 RF 功率 (W)
+              <input type="number" step="1" id="recipe-rf" value="850" required />
+            </label>
+          </div>
+          <button type="submit" class="btn btn-primary">下發 Recipe 至機台 (S2F41)</button>
+          <span class="cmd-feedback" id="cmd-feedback"></span>
+        </form>
+      </article>
+
+      <article class="panel panel-alarms">
+        <div class="panel-header">
+          <div>
+            <h2>即時異常攔截與 AOI 快照紀錄</h2>
+            <p class="panel-desc">僅於異常發生時保留 Ring Buffer 關鍵影像快照至硬碟</p>
+          </div>
+        </div>
+        <div class="alarm-table-wrap">
+          <table class="alarm-table">
+            <thead>
+              <tr>
+                <th>快照 ID</th>
+                <th>機台 / Die</th>
+                <th>異常原因 / 瑕疵分類</th>
+                <th>Z-Score / 耗時</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="alarm-tbody">
+              <tr>
+                <td colspan="5" class="empty-cell">等待機台串流數據中...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <!-- Real-time 3-Sigma Auto Lot Hold Popup -->
+  <div class="toast-alert hidden" id="hold-toast" role="alert">
+    <div class="toast-icon">!</div>
+    <div class="toast-body">
+      <strong id="toast-title">3-Sigma Auto Lot Hold 觸發</strong>
+      <p id="toast-msg"></p>
+    </div>
+    <div class="toast-actions">
+      <button type="button" class="btn btn-sm btn-primary" id="toast-inspect-btn">檢視 AOI 快照</button>
+      <button type="button" class="btn btn-sm btn-ghost" id="toast-close-btn">關閉</button>
+    </div>
+  </div>
+
+  <!-- AOI Defect Snapshot Modal -->
+  <div class="modal-backdrop hidden" id="snapshot-modal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-snap-title">AOI 瑕疵局部放大與邊緣特徵分析</h2>
+          <p class="panel-desc" id="modal-snap-meta"></p>
+        </div>
+        <button type="button" class="btn btn-ghost" id="modal-close-btn">✕ 關閉</button>
+      </div>
+      <div class="modal-body">
+        <div class="aoi-canvases">
+          <div class="aoi-panel">
+            <h3>原始 32×32 AOI 灰階影像 (Ring Buffer 快照)</h3>
+            <canvas id="aoi-raw-canvas" width="224" height="224"></canvas>
+          </div>
+          <div class="aoi-panel">
+            <h3>C++ Sobel 邊緣特徵提取圖</h3>
+            <canvas id="aoi-edge-canvas" width="224" height="224"></canvas>
+          </div>
+        </div>
+        <div class="aoi-metrics mono" id="modal-aoi-metrics"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" id="modal-ack-btn">確認警報 (Acknowledge)</button>
+        <button type="button" class="btn btn-success" id="modal-release-btn">解除該機台 Lot Hold</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
